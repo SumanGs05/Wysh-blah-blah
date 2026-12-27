@@ -21,6 +21,8 @@ Audio modes
 
 Usage
     python3 wysh_av.py            # run everything
+    python3 wysh_av.py --upright  # vertical board, people at mic height
+    python3 wysh_av.py --upright --hfov 40  # measured portrait horizontal field of view
     python3 wysh_av.py --pi-video # process video on Pi if phone is inaccessible to browser
     python3 wysh_av.py --tap      # tap test: which channel hears which mic
 """
@@ -216,8 +218,21 @@ poll();
 </script></body></html>"""
 
 
-DIRECT_VIEW = b"""<div style="position:relative;overflow:hidden;max-width:1280px;background:#222">
-<img id="phone" alt="Waiting for phone camera" style="display:block;width:100%;min-height:160px;transform-origin:0 0">
+DIRECT_VIEW = b"""<style>
+body{width:min(100%,1280px,max(860px,134vh));margin:auto!important;background:#0c1015!important;color:#edf2f6!important;font:14px system-ui!important}
+#stage{position:relative;overflow:hidden;width:100%;aspect-ratio:16/9;background:#151a21}
+#deck{padding:12px 16px 16px!important;background:#151a21;font:14px system-ui!important}
+#deck>div:nth-child(2),#deck>div:nth-child(3),#infoRow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#infoRow{justify-content:space-between;color:#bdc7d1;font-size:13px}
+#deck button,#rotation{background:#222b36;border:1px solid #394653;color:#f3f6fa;cursor:pointer;border-radius:7px;margin:0;font:500 13px system-ui;min-height:32px;min-width:32px;padding:5px 11px}
+#deck button:hover,#rotation:hover{background:#34454e}
+#deck button[aria-pressed=true]{background:#92e9cf;color:#09241d}
+#deck input{accent-color:#92e9cf;width:clamp(85px,10vw,145px)}
+#st,#st2{font:12px system-ui!important;font-variant-numeric:tabular-nums!important}
+#angles{display:flex;align-items:center;gap:8px}
+#sensor{color:#92e9cf}
+</style><div id="stage">
+<img id="phone" alt="Waiting for phone camera" style="position:absolute;top:0;left:0;transform-origin:0 0;visibility:hidden">
 <canvas id="v" style="position:absolute;inset:0;width:100%;height:100%;cursor:crosshair"></canvas>
 </div><div id="warning" style="padding-left:10px;color:#ffc664"></div>"""
 
@@ -229,22 +244,76 @@ phone.onerror=()=>{warn.textContent='Camera unavailable. Start IP Webcam or chec
   clearTimeout(retry); retry=setTimeout(()=>{phone.src=cameraURL},3000)};
 phone.onload=()=>{warn.textContent='';clearTimeout(retry)};
 phone.src=cameraURL;
+const deck=info.parentElement; deck.id='deck';
+const row=document.createElement('div');row.id='infoRow';deck.prepend(row);row.append(info);
+row.insertAdjacentHTML('beforeend','<label id="angles"><span id="sensor"></span> Phone <select id="rotation"><option value="auto">Auto</option><option value="90">Portrait</option><option value="0">Landscape</option><option value="180">Landscape flipped</option><option value="270">Portrait flipped</option></select></label>');
+const rotation=document.getElementById('rotation'), sensor=document.getElementById('sensor');
+let latest=null, detected=90, sensing=false, pending=null, repeats=0;
+try{rotation.value=localStorage.getItem('wyshPhone')||'auto'}catch(e){}
+function angle(){return rotation.value==='auto'?detected:Number(rotation.value)}
+function fromGravity(x,y){
+ if(Math.max(Math.abs(x),Math.abs(y))<4 || Math.abs(Math.abs(x)-Math.abs(y))<1.5)return null;
+ return Math.abs(y)>Math.abs(x)?(y>0?90:270):(x>0?0:180);
+}
+async function watchPhone(){
+ if(rotation.value==='auto'&&!document.hidden){
+  try{
+   const response=await fetch(new URL('/sensors.json?sense=gravity,accel',cameraURL),{cache:'no-store',signal:AbortSignal.timeout(2300)});
+   const data=await response.json();
+   const rows=data.gravity?.data?.length?data.gravity.data:data.accel?.data;
+   const xy=rows?.[rows.length-1]?.[1];
+   sensing=!!xy && Number.isFinite(xy[0]) && Number.isFinite(xy[1]);
+   if(sensing){
+    const a=fromGravity(xy[0],xy[1]);
+    repeats=(a===pending)?repeats+1:1;pending=a;
+    if(a!==null&&repeats>=2)detected=a;
+   }
+  }catch(e){sensing=false}
+ }
+ setTimeout(watchPhone,sensing?500:2500);
+}
+watchPhone();
+rotation.onchange=()=>{try{localStorage.setItem('wyshPhone',rotation.value)}catch(e){} if(latest)overlay(latest)};
+window.addEventListener('resize',()=>{if(latest)overlay(latest)});
+function shape(w,h){
+ const a=angle(),turn=a%180!==0;
+ const raw=phone.naturalWidth&&phone.naturalHeight?phone.naturalWidth/phone.naturalHeight:16/9;
+ const ratio=turn?1/raw:raw;
+ const W=Math.max(w,h*ratio),H=W/ratio;
+ return {a,turn,W,H,pad:(W-w)/2};
+}
+function clickFraction(e,r){
+ return .5+(e.clientX-r.left-r.width/2)/shape(r.width,r.height).W;
+}
 function overlay(j){
+ latest=j;
+ sensor.textContent=rotation.value==='auto'?(sensing?(angle()%180?'Portrait':'Landscape'):'Sensor off - select orientation'):'';
+ const buttons=deck.querySelectorAll('button');
+ ['omni','das','sd','mvdr'].forEach((m,i)=>buttons[3+i].setAttribute('aria-pressed',String(j.mode===m)));
+ buttons[7].setAttribute('aria-pressed',String(j.mask));
+ buttons[8].setAttribute('aria-pressed',String(!j.mask));
  const w=v.width=Math.max(1,v.clientWidth), h=v.height=Math.max(1,v.clientHeight);
  const c=v.getContext('2d'), z=j.scale;
- phone.style.transform='matrix('+z+',0,0,'+z+','+(-w*z*j.left)+','+((1-z)*h/2)+')';
+ const {a,turn,W,H,pad}=shape(w,h),bottom=h;
+ const tx=-W*z*j.left-pad,ty=(h-z*H)/2;
+ const matrix={0:[z,0,0,z,tx,ty],90:[0,z,-z,0,tx+W*z,ty],
+  180:[-z,0,0,-z,tx+W*z,ty+H*z],270:[0,-z,z,0,tx,ty+H*z]}[a];
+ phone.style.width=(turn?H:W)+'px';phone.style.height=(turn?W:H)+'px';
+ phone.style.transform='matrix('+matrix.join(',')+')';
+ const px=x=>x*W-pad;
+ phone.style.visibility='visible';
  c.font='bold 14px sans-serif'; c.shadowColor='#000'; c.shadowBlur=3;
  function line(x,col,width){if(x<0||x>1)return;
-   c.strokeStyle=col;c.lineWidth=width;c.beginPath();c.moveTo(w*x,0);c.lineTo(w*x,h);c.stroke()}
+   c.strokeStyle=col;c.lineWidth=width;c.beginPath();c.moveTo(px(x),0);c.lineTo(px(x),h);c.stroke()}
  for(const [a,x] of j.grid){
-   if(x<0||x>1)continue;
+   if(px(x)<0||px(x)>w)continue;
    c.fillStyle=a?'white':'yellow';line(x,a?'#ffffff66':'yellow',a?1:2);
-   c.fillText((a>0?'+':'')+a,Math.min(w-24,w*x+3),21)}
+   c.fillText((a>0?'+':'')+a,Math.min(w-24,px(x)+3),21)}
  if(j.target!==null)line(j.target,'#ff4040',3);
  c.strokeStyle=c.fillStyle='orange';c.lineWidth=3;c.beginPath();
- j.curve.forEach((p,i)=>c.lineTo(i*w/100,h-30-p*Math.min(90,h*.28)));c.stroke();
- if(j.peak_x!==null){c.beginPath();c.arc(w*j.peak_x,h-38-Math.min(90,h*.28),6,0,7);c.fill()}
- c.fillStyle='white';c.fillText('Video '+z.toFixed(1)+'x   Beam '+j.az.toFixed(1)+' deg',10,h-9);
+ j.curve.forEach((p,i)=>c.lineTo(px(i/100),bottom-30-p*Math.min(90,h*.28)));c.stroke();
+ if(j.peak_x!==null){c.beginPath();c.arc(px(j.peak_x),bottom-38-Math.min(90,h*.28),6,0,7);c.fill()}
+ c.fillStyle='white';c.fillText('Video '+z.toFixed(1)+'x   Beam '+j.az.toFixed(1)+' deg',10,bottom-9);
 }
 """
 
@@ -253,6 +322,8 @@ def direct_server():
     start = AV_PAGE.index(b'<img ')
     end = AV_PAGE.index(b'>', start) + 1
     page = AV_PAGE[:start] + DIRECT_VIEW + AV_PAGE[end:]
+    page = page.replace(b'(e.clientX-r.left)/r.width', b'clickFraction(e,r)')
+    page = page.replace(b'<head>', b'<head><meta name="viewport" content="width=device-width, initial-scale=1">')
     url = json.dumps(cam.CAMERA_SOURCE).replace('<', '%3C').encode()
     script = DIRECT_JS.replace(b"'__PHONE_URL__'", url)
     page = page.replace(b'function show(j){', script + b'function show(j){ overlay(j);')
@@ -267,18 +338,43 @@ def direct_server():
             pass
 
 
+class UprightBeamformer(bf.Beamformer):
+    """Horizontal scan across the front of a vertical array at source height."""
+    def __init__(self, positions):
+        super().__init__(positions)  # keep actual pair distances for diffuse noise
+        self.doa_az = np.arange(-90., 90.01, bf.DOA_STEP_DEG)
+        delays = np.sin(np.radians(self.doa_az))[:, None] * self.pos[None, :, 0] / bf.SPEED_OF_SOUND
+        self.A_T = np.ascontiguousarray(np.exp(
+            -2j * np.pi * self.fb[:, None, None] * delays[None, :, :]))
+        self.doa = np.zeros(len(self.doa_az))
+
+    def _steer(self, az_deg, freqs):
+        delays = self.pos[:, 0] * np.sin(np.radians(az_deg)) / bf.SPEED_OF_SOUND
+        return np.exp(2j * np.pi * freqs[:, None] * delays[None, :])
+
+
 # --------------------------------- main --------------------------------
 def main():
-    args = sys.argv[1:]
+    import argparse
+    parser = argparse.ArgumentParser(description="WYSH wide viewer")
+    parser.add_argument('--upright', action='store_true', help='Vertical mic board facing the talkers')
+    parser.add_argument('--hfov', type=float, help='Measured horizontal view in portrait degrees')
+    parser.add_argument('--tap', action='store_true')
+    parser.add_argument('--pi-video', action='store_true', help='Legacy unrotated Pi video path')
+    parser.add_argument('port', nargs='?', default=bf.SERIAL_PORT)
+    opts = parser.parse_args()
+    if opts.upright:
+        bf.Beamformer = UprightBeamformer
+    if opts.hfov is not None:
+        if not 0 < opts.hfov < 180:
+            parser.error('HFOV must be between 0 and 180 degrees')
+        cam.CAMERA_HFOV_DEG = opts.hfov
     direct = (str(cam.CAMERA_SOURCE).startswith(('http://','https://'))
               and cam.urlparse(cam.CAMERA_SOURCE).hostname not in ('localhost','127.0.0.1')
-              and not cam.CAMERA_ROTATE_180 and '--pi-video' not in args)
-    args = [a for a in args if a != '--pi-video']
+              and not cam.CAMERA_ROTATE_180 and not opts.pi_video)
     bf.MAP_INTERVAL = 8
-    tap = '--tap' in args
-    args = [a for a in args if a != '--tap']
-    port = args[0] if args else bf.SERIAL_PORT
-    if tap:
+    port = opts.port
+    if opts.tap:
         tap_test(port)
         return
 
