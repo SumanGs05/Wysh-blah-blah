@@ -19,7 +19,7 @@ What the DSP does
 
 Latency (what was wrong before): aplay was started with a 200 ms ring buffer that has to fill before it plays,
 a 64 KiB pipe (= 2 s of audio) in front of it and a 300 ms frame queue.  Now every stage is bounded:
-    FPGA->Pi read (2 ms) + DSP window (16 ms) + aplay ring (AUDIO_BUFFER_US) + small pipe (bounded) ~= 80-100 ms.
+    FPGA->Pi read (2 ms) + DSP window (16 ms) + aplay ring (AUDIO_BUFFER_US) + small pipe (bounded) ~= 140-160 ms.
 When something is too slow the OLD audio is dropped (a tiny click), it never piles up.
 
 Usage:  python3 wysh_beamformer.py            (stand-alone, keyboard control)
@@ -51,9 +51,9 @@ ALSA_DEVICE = 'plughw:CARD=Headphones,DEV=0'
 # --- output latency ------------------------------------------------------------------------
 # aplay only starts playing when its ring buffer is FULL, so AUDIO_BUFFER_US *is* the output latency.
 # If you hear crackling/underruns raise it (80000, 100000); if you want lower, try 40000.
-AUDIO_BUFFER_US = 60000
+AUDIO_BUFFER_US = 120000
 AUDIO_PERIOD_US = 15000
-PIPE_BYTES = 4096                 # kernel pipe in front of aplay (default 65536 = 2 s of audio!)
+PIPE_BYTES = 8192                 # kernel pipe in front of aplay (default 65536 = 2 s of audio!)
 MAX_PIPE_BACKLOG = 2048           # bytes (~63 ms): if aplay is further behind than this we DROP, not queue
 MAX_BUFFER_S = 0.08               # input queue cap (was 0.3 s)
 READ_FRAMES = 32                  # serial read size in frames (~2 ms)
@@ -77,6 +77,8 @@ FREQ_MIN = 300.0
 FREQ_MAX = 4000.0
 HIGH_PASS_HZ = 100.0
 ALPHA = 0.98           # covariance smoothing per frame (MVDR)
+ENABLE_SOUND_MAP = True
+MAP_INTERVAL = 1
 OUTPUT_GAIN = 3.0
 SPEED_OF_SOUND = 343.0
 
@@ -297,11 +299,15 @@ class Beamformer:
         Xn = Xb / (mag + 1e-12)                                                 # phase only
 
         # ---- sound map (SRP-PHAT), energy-gated so quiet noise bins do not vote ----
-        E = (mag ** 2).sum(axis=1)
-        wgt = E / (E + np.median(E) + 1e-12)
-        s = np.matmul(self.A_T, Xn[:, :, None])[..., 0]                         # (Fb, n_az)
-        p = ((s.real ** 2 + s.imag ** 2) * wgt[:, None]).sum(axis=0) / (wgt.sum() * M ** 2 + 1e-12)
-        self.doa = DOA_SMOOTH * self.doa + (1 - DOA_SMOOTH) * p
+        tick = getattr(self, '_map_tick', 0)
+        self._map_tick = (tick + 1) % MAP_INTERVAL
+        if ENABLE_SOUND_MAP and tick == 0:
+            E = (mag ** 2).sum(axis=1)
+            wgt = E / (E + np.median(E) + 1e-12)
+            s = np.matmul(self.A_T, Xn[:, :, None])[..., 0]                         # (Fb, n_az)
+            p = ((s.real ** 2 + s.imag ** 2) * wgt[:, None]).sum(axis=0) / (wgt.sum() * M ** 2 + 1e-12)
+            smooth = DOA_SMOOTH ** MAP_INTERVAL
+            self.doa = smooth * self.doa + (1 - smooth) * p
 
         t = min(max((zoom - 1.0) / (ZOOM_MAX - 1.0), 0.0), 1.0)
 
@@ -414,6 +420,8 @@ def stats_loop():
 
 # ================================ MAIN ================================
 def main():
+    global ENABLE_SOUND_MAP
+    ENABLE_SOUND_MAP = False  # Only the AV viewer consumes the map.
     global running, azimuth, mode, gain, zoom, mask_on
     port = sys.argv[1] if len(sys.argv) > 1 else SERIAL_PORT
     print("WYSH beamformer (stand-alone)")
@@ -456,7 +464,6 @@ def main():
             except ValueError:
                 print("unknown command")
     running = False
-    time.sleep(0.3)
     player.close()
     ser.close()
 

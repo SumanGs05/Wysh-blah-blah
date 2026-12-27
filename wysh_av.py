@@ -21,6 +21,7 @@ Audio modes
 
 Usage
     python3 wysh_av.py            # run everything
+    python3 wysh_av.py --pi-video # process video on Pi if phone is inaccessible to browser
     python3 wysh_av.py --tap      # tap test: which channel hears which mic
 """
 import os
@@ -119,7 +120,20 @@ def draw_sound_map(img):
 
 def route_status(q):
     peak, theta, clear = sound_peak()
-    return {'az': bf.azimuth, 'mode': bf.mode, 'gain': bf.gain, 'zoom': bf.zoom, 'mask': bf.mask_on,
+    power = bf.doa_state.get('p')
+    curve = []
+    if power is not None:
+        norm = (power - power.min()) / (np.ptp(power) + 1e-12)
+        angles = [cam.view_x_to_az(i / 100) for i in range(101)]
+        th = bf.AZIMUTH_SIGN * (np.asarray(angles) + state['offset'])
+        curve = np.interp(th, bf.doa_state['az'], norm, period=360).round(3).tolist()
+    half = cam.CAMERA_HFOV_DEG / 2
+    edge = int(half // cam.GRID_STEP_DEG) * cam.GRID_STEP_DEG
+    return {'grid': [(a, cam.az_to_view_x(a)) for a in range(-edge, edge+1, cam.GRID_STEP_DEG)],
+            'target': None if cam.selected_az is None else cam.az_to_view_x(cam.selected_az),
+            'peak_x': cam.az_to_view_x(peak) if clear and abs(peak) <= half else None,
+            'curve': curve, 'left': cam._x0(), 'scale': cam.view_zoom,
+            'az': bf.azimuth, 'mode': bf.mode, 'gain': bf.gain, 'zoom': bf.zoom, 'mask': bf.mask_on,
             'offset': state['offset'], 'focus': state['focus'], 'peak': peak, 'peak_clear': clear,
             'frames': bf.stats['frames'], 'dropped': bf.stats['dropped'], 'resync': bf.stats['resync'],
             'skipped': bf.stats['skipped'], 'dsp': bf.stats['dsp_load'] * 100.0,
@@ -197,13 +211,70 @@ v.addEventListener('click', async e=>{
   const j=await (await fetch('/click?x='+x)).json(); info.textContent='steering to '+j.az.toFixed(1)+' deg'; refresh(); });
 v.addEventListener('wheel', e=>{ e.preventDefault(); const r=v.getBoundingClientRect();
   zoomAt(e.deltaY<0?1:-1,(e.clientX-r.left)/r.width); }, {passive:false});
-setInterval(refresh, 1000); refresh();
+async function poll(){ await refresh(); setTimeout(poll,document.hidden?1500:180); }
+poll();
 </script></body></html>"""
+
+
+DIRECT_VIEW = b"""<div style="position:relative;overflow:hidden;max-width:1280px;background:#222">
+<img id="phone" alt="Waiting for phone camera" style="display:block;width:100%;min-height:160px;transform-origin:0 0">
+<canvas id="v" style="position:absolute;inset:0;width:100%;height:100%;cursor:crosshair"></canvas>
+</div><div id="warning" style="padding-left:10px;color:#ffc664"></div>"""
+
+DIRECT_JS = b"""
+const phone=document.getElementById('phone'), warn=document.getElementById('warning');
+const cameraURL='__PHONE_URL__';
+let retry;
+phone.onerror=()=>{warn.textContent='Camera unavailable. Start IP Webcam or check '+cameraURL;
+  clearTimeout(retry); retry=setTimeout(()=>{phone.src=cameraURL},3000)};
+phone.onload=()=>{warn.textContent='';clearTimeout(retry)};
+phone.src=cameraURL;
+function overlay(j){
+ const w=v.width=Math.max(1,v.clientWidth), h=v.height=Math.max(1,v.clientHeight);
+ const c=v.getContext('2d'), z=j.scale;
+ phone.style.transform='matrix('+z+',0,0,'+z+','+(-w*z*j.left)+','+((1-z)*h/2)+')';
+ c.font='bold 14px sans-serif'; c.shadowColor='#000'; c.shadowBlur=3;
+ function line(x,col,width){if(x<0||x>1)return;
+   c.strokeStyle=col;c.lineWidth=width;c.beginPath();c.moveTo(w*x,0);c.lineTo(w*x,h);c.stroke()}
+ for(const [a,x] of j.grid){
+   if(x<0||x>1)continue;
+   c.fillStyle=a?'white':'yellow';line(x,a?'#ffffff66':'yellow',a?1:2);
+   c.fillText((a>0?'+':'')+a,Math.min(w-24,w*x+3),21)}
+ if(j.target!==null)line(j.target,'#ff4040',3);
+ c.strokeStyle=c.fillStyle='orange';c.lineWidth=3;c.beginPath();
+ j.curve.forEach((p,i)=>c.lineTo(i*w/100,h-30-p*Math.min(90,h*.28)));c.stroke();
+ if(j.peak_x!==null){c.beginPath();c.arc(w*j.peak_x,h-38-Math.min(90,h*.28),6,0,7);c.fill()}
+ c.fillStyle='white';c.fillText('Video '+z.toFixed(1)+'x   Beam '+j.az.toFixed(1)+' deg',10,h-9);
+}
+"""
+
+def direct_server():
+    import json
+    start = AV_PAGE.index(b'<img ')
+    end = AV_PAGE.index(b'>', start) + 1
+    page = AV_PAGE[:start] + DIRECT_VIEW + AV_PAGE[end:]
+    url = json.dumps(cam.CAMERA_SOURCE).replace('<', '%3C').encode()
+    script = DIRECT_JS.replace(b"'__PHONE_URL__'", url)
+    page = page.replace(b'function show(j){', script + b'function show(j){ overlay(j);')
+    start = page.index(b"+' | video '")
+    end = page.index(b'; }', start)
+    cam.PAGE = page[:start] + b" +' | video direct from phone'" + page[end:]
+    with cam.ThreadingHTTPServer(('0.0.0.0', cam.HTTP_PORT), cam.Handler) as srv:
+        print(f"Open http://wyshpi.local:{cam.HTTP_PORT} in your laptop browser")
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
 
 
 # --------------------------------- main --------------------------------
 def main():
     args = sys.argv[1:]
+    direct = (str(cam.CAMERA_SOURCE).startswith(('http://','https://'))
+              and cam.urlparse(cam.CAMERA_SOURCE).hostname not in ('localhost','127.0.0.1')
+              and not cam.CAMERA_ROTATE_180 and '--pi-video' not in args)
+    args = [a for a in args if a != '--pi-video']
+    bf.MAP_INTERVAL = 8
     tap = '--tap' in args
     args = [a for a in args if a != '--tap']
     port = args[0] if args else bf.SERIAL_PORT
@@ -218,6 +289,9 @@ def main():
         print(f"Cannot open {port}: {e}")
         sys.exit(1)
 
+    bf.AUDIO_BUFFER_US = 180000  # AV only: tolerate short scheduling stalls
+    bf.MAX_BUFFER_S = 0.24
+    bf.MAX_PIPE_BACKLOG = 4096
     player = bf.open_audio()
 
     bf.mode = 'sd'                       # robust super-directive beam; try MVDR once the sound map matches the video
@@ -235,10 +309,9 @@ def main():
     print(f"audio: {port} -> beamformer ({len(bf.MIC_CHANNELS)} mics) -> {bf.ALSA_DEVICE}")
     print(f"video: {cam.CAMERA_SOURCE}   HFOV {cam.CAMERA_HFOV_DEG:g} deg")
     try:
-        cam.main()
+        direct_server() if direct else cam.main()
     finally:
         bf.running = False
-        time.sleep(0.3)
         player.close()
         ser.close()
         print("done")
