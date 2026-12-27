@@ -1,118 +1,130 @@
 #!/usr/bin/env python3
 """
 WYSH beamformer - Raspberry Pi side
-FPGA (Tang Nano 9K) --UART 3 Mbaud--> Pi --> MVDR / delay-and-sum --> headphones
+FPGA (Tang Nano 9K) --UART 3 Mbaud--> Pi --> beamformer + audio ZOOM --> headphones
 
 Stream format sent by the FPGA (one frame per audio sample):
     0xA5 | ch0_hi ch0_lo | ch1_hi ch1_lo | ... | ch7_hi ch7_lo     (17 bytes, int16 big-endian)
     ch0..ch5 = mics 0..5 (D0..D2),  ch6 = empty slot,  ch7 = centre mic (D3)
 
-Usage:
-    python3 wysh_beamformer.py                 # uses SERIAL_PORT below
-    python3 wysh_beamformer.py /dev/ttyUSB0    # override the port
+What the DSP does
+    1. beam   : 'sd'   = super-directive beamformer (fixed, robust, sharpest that is still safe)   <- default
+                'mvdr' = adaptive null-steering (strongest on a single interferer, fragile if the
+                         geometry below is not exactly right - it can cancel the talker you want)
+                'das'  = delay-and-sum (very wide on a 9 cm array - mostly for comparison)
+    2. zoom   : spatial filter on every time-frequency bin.  It measures how well the phases across the
+                mics match the steered direction, *normalised per frequency* so it also works at low
+                frequencies where a 9 cm array barely sees any angle.  Strength grows with `zoom` (1x..4x).
+    3. map    : SRP-PHAT direction-of-arrival estimate (`doa_state`) to CHECK the geometry.
 
-Needs only numpy + pyserial. Audio goes out through `aplay` (no PyAudio).
+Latency (what was wrong before): aplay was started with a 200 ms ring buffer that has to fill before it plays,
+a 64 KiB pipe (= 2 s of audio) in front of it and a 300 ms frame queue.  Now every stage is bounded:
+    FPGA->Pi read (2 ms) + DSP window (16 ms) + aplay ring (AUDIO_BUFFER_US) + small pipe (bounded) ~= 80-100 ms.
+When something is too slow the OLD audio is dropped (a tiny click), it never piles up.
 
-Controls while running:
-    <number>   steer the beam, degrees  (0 = straight ahead, +90 = right, -90 = left, +-180 = behind)
-    s          sweep -90..+90 deg, print output level per angle, beam goes to the loudest
-    m          toggle MVDR <-> delay-and-sum
-    g <x>      output gain, e.g.  g 5
-    q          quit
+Usage:  python3 wysh_beamformer.py            (stand-alone, keyboard control)
+        python3 wysh_av.py                    (with the camera, normal use)
 """
 import os
+for _v in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
+    os.environ.setdefault(_v, '1')       # tiny matrices: BLAS worker threads only burn CPU the camera needs
+
 import sys
 import time
-import math
-import queue
+import array
+import fcntl
+import termios
 import threading
 import subprocess
-import multiprocessing as mp
+from collections import deque
 
 import numpy as np
 import serial
 
 # =============================== CONFIG ===============================
-SERIAL_PORT = '/dev/serial0'      # FPGA UART on Pi pin 10 (GPIO15). USB device would be /dev/ttyUSB0 or /dev/ttyACM0
+SERIAL_PORT = '/dev/serial0'
 SERIAL_BAUD = 3000000
 
 SAMPLE_RATE = 27e6 / 26 / 64      # ~16226 Hz, fixed by the FPGA clock divider
-ALSA_DEVICE = 'plughw:Headphones' # Pi 3.5 mm jack (see `aplay -l`)
-ALSA_BUFFER_US = 400000           # aplay -B, in microseconds (400 ms). Raise if underruns appear.
+ALSA_DEVICE = 'plughw:CARD=Headphones,DEV=0'
 
-# --- which FPGA channels to use and where those mics physically sit -------------
-# 6-mic ring: ch0..ch5 = mics 0..5.  Coordinates in metres: x = right, y = straight ahead.
-# Azimuth 0 = straight ahead (+y), +90 = right (+x), -90 = left.
-#
-# !! Two things below are ASSUMPTIONS until you check them on your board:
-#    RING_RADIUS_M    - measure centre-of-board to a ring mic (or half the distance between opposite mics)
-#    RING_ANGLES_DEG  - angle of each channel around the ring, 0 = top of the board, clockwise.
-#                       Default assumes ch0..ch5 run around the ring in order, 60 deg apart.
-#                       Use the `s` sweep to check this against a sound source.
+# --- output latency ------------------------------------------------------------------------
+# aplay only starts playing when its ring buffer is FULL, so AUDIO_BUFFER_US *is* the output latency.
+# If you hear crackling/underruns raise it (80000, 100000); if you want lower, try 40000.
+AUDIO_BUFFER_US = 60000
+AUDIO_PERIOD_US = 15000
+PIPE_BYTES = 4096                 # kernel pipe in front of aplay (default 65536 = 2 s of audio!)
+MAX_PIPE_BACKLOG = 2048           # bytes (~63 ms): if aplay is further behind than this we DROP, not queue
+MAX_BUFFER_S = 0.08               # input queue cap (was 0.3 s)
+READ_FRAMES = 32                  # serial read size in frames (~2 ms)
+
+# --- 6-mic ring: ch0..ch5 = mics 0..5.  x = right, y = straight ahead (metres).
+# Azimuth 0 = straight ahead, +90 = right, -90 = left.
+# !! ASSUMPTIONS until checked on your board (use `wysh_av.py --tap` and the sound map):
 RING_RADIUS_M = 0.046
-RING_ANGLES_DEG = [0, 60, 120, 180, 240, 300]
+RING_ANGLES_DEG = [0, 60, 120, 180, 240, 300]    # angle of ch0..ch5, 0 = top of board, clockwise
 
 MIC_CHANNELS = [0, 1, 2, 3, 4, 5]
 _ang = np.radians(RING_ANGLES_DEG)
 MIC_POSITIONS = RING_RADIUS_M * np.stack([np.sin(_ang), np.cos(_ang)], axis=1)
 
-# Add the centre mic (ch7) at the origin by using:
-#   MIC_CHANNELS = [0, 1, 2, 3, 4, 5, 7]
-#   MIC_POSITIONS = np.vstack([MIC_POSITIONS, [0.0, 0.0]])
-
-AZIMUTH_SIGN = 1.0     # set to -1.0 if the beam turns out mirrored left <-> right
+AZIMUTH_SIGN = -1.0
 
 # --- DSP ----------------------------------------------------------------------
 NFFT = 256             # 63 Hz bins, 16 ms window
-HOP = NFFT // 2        # sqrt-Hann analysis+synthesis at 50 % overlap = perfect reconstruction
-FREQ_MIN = 300.0       # MVDR is applied in this band; outside it plain delay-and-sum
+HOP = NFFT // 2
+FREQ_MIN = 300.0
 FREQ_MAX = 4000.0
-HIGH_PASS_HZ = 100.0   # bins below this are zeroed (removes DC and rumble)
-ALPHA = 0.98           # covariance smoothing per frame (~127 frames/s -> ~0.4 s memory)
-LOADING = 0.05         # diagonal loading, relative to signal power (higher = safer, closer to DAS)
-WEIGHT_EVERY = 4       # MVDR weights are recomputed every N hops (covariance still updates every hop)
-OUTPUT_GAIN = 7.0
-QUEUE_CHUNKS = 200     # max serial chunks waiting for the DSP (~3 s of audio)
-
+HIGH_PASS_HZ = 100.0
+ALPHA = 0.98           # covariance smoothing per frame (MVDR)
+OUTPUT_GAIN = 3.0
 SPEED_OF_SOUND = 343.0
 
-# --- stream constants (must match the FPGA) ------------------------------------
+# --- audio ZOOM: values at zoom 1x  ->  zoom ZOOM_MAX ---------------------------
+ZOOM_MAX = 4.0
+SD_LOADING = (0.05, 0.008)     # super-directive diagonal loading: lower = sharper but more mic-noise/mismatch sensitive
+MVDR_LOADING = (0.10, 0.03)    # adaptive MVDR loading (floor raised from 0.02: less self-cancellation)
+MASK_REJECT_DEG = (110.0, 45.0)  # directions further than this from the look direction are rejected by the zoom filter
+MASK_GAMMA = (1.0, 2.0)        # steepness of the zoom filter
+MASK_FLOOR = (0.20, 0.03)      # minimum gain of rejected bins
+MASK_C_OFF_CAP = 0.92          # keeps the per-frequency normalisation sane at very low frequencies
+MASK_RELEASE = 0.75            # gain release per frame (higher = smoother / slower to close, fewer 'bubbles')
+MAKEUP_DB_MAX = 5.0            # level make-up at max zoom (the filter also removes some of the target)
+DOA_STEP_DEG = 5.0
+DOA_SMOOTH = 0.9
+
+# --- stream constants ----------------------------------------------------------
 SYNC = 0xA5
-SYNC_BYTE = b'\xa5'
 N_STREAM_CH = 8
 FRAME = 1 + 2 * N_STREAM_CH   # 17 bytes
+
+MODES = ['omni', 'das', 'sd', 'mvdr']
 
 # =============================== STATE ================================
 running = True
 azimuth = 0.0
-mode = 'mvdr'
+mode = 'sd'            # 'omni' (everything) | 'das' | 'sd' | 'mvdr'
+mask_on = True         # spatial (zoom) filter
+zoom = 2.0
 gain = OUTPUT_GAIN
-stats = {'underrun': 0}
-dsp_t = {'busy': 0.0, 'calls': 0, 'max': 0.0}          # time spent inside bf.process()
-level = {'sum_sq': 0.0, 'n': 0, 'last_rms': 0.0}       # output level (before gain)
-lock = threading.Lock()
-
-# Shared counters between the reader process and the main process.
-# Index: 0 = resync bytes discarded, 1 = frames received, 2 = frames dropped (DSP too slow)
-CNT_RESYNC, CNT_FRAMES, CNT_DROPPED = 0, 1, 2
+stats = {'frames': 0, 'dropped': 0, 'resync': 0, 'skipped': 0, 'dsp_load': 0.0, 'q_ms': 0.0, 'pipe_ms': 0.0}
+doa_state = {'az': None, 'p': None}      # sound map: array-frame azimuths and relative power
 
 
 # ============================ FRAME PARSER ============================
-def extract_frames(buf, cnt):
+def extract_frames(buf):
     """Pull complete, aligned frames out of bytearray `buf` (consumed in place).
-    Locks only when 4 consecutive frames start with the sync byte.
     Returns int16 array (n, 8) or None."""
-    need = 4 * FRAME
-    slipped = 0
-    while len(buf) >= need and not all(buf[i * FRAME] == SYNC for i in range(4)):
-        del buf[0]
-        slipped += 1
-    if slipped:
-        cnt[CNT_RESYNC] += slipped
-
-    if len(buf) < need:
+    while len(buf) >= 4 * FRAME and not (buf[0] == SYNC and buf[FRAME] == SYNC and
+                                         buf[2 * FRAME] == SYNC and buf[3 * FRAME] == SYNC):
+        stats['resync'] += 1
+        nxt = buf.find(b'\xa5', 1)
+        if nxt < 0:
+            buf.clear()
+        else:
+            del buf[:nxt]
+    if len(buf) < 4 * FRAME:
         return None
-
     n = len(buf) // FRAME
     raw = np.frombuffer(bytes(buf[:n * FRAME]), np.uint8).reshape(n, FRAME)
     bad = np.flatnonzero(raw[:, 0] != SYNC)
@@ -126,49 +138,88 @@ def extract_frames(buf, cnt):
     return pcm
 
 
-# ============================= READER PROCESS =========================
-def reader_proc(port, baud, out_q, cnt):
-    """Runs in its own process so the DSP work can't take the GIL away from it.
-    Does only: read bytes, parse frames, select channels, push to the queue."""
-    try:
-        os.sched_setaffinity(0, {3})   # keep the reader on core 3, away from the DSP
-    except Exception:
-        pass
-    try:
-        os.nice(-10)                   # higher priority; needs root
-    except OSError:
-        pass
+# ============================ FRAME QUEUE =============================
+class FrameQueue:
+    def __init__(self, max_frames):
+        self.q = deque()
+        self.n = 0
+        self.max = max_frames
+        self.cv = threading.Condition()
 
-    try:
-        ser = serial.Serial(port, baud, timeout=0.1)
-        ser.reset_input_buffer()
-    except Exception as e:
-        print(f"Cannot open {port}: {e}", flush=True)
-        return
+    def put(self, arr):
+        with self.cv:
+            self.q.append(arr)
+            self.n += len(arr)
+            while self.n > self.max and len(self.q) > 1:     # too far behind: drop the OLDEST audio
+                old = self.q.popleft()
+                self.n -= len(old)
+                stats['dropped'] += len(old)
+            self.cv.notify()
 
-    buf = bytearray()
-    while True:
+    def get(self, timeout=0.2):
+        with self.cv:
+            if not self.q:
+                self.cv.wait(timeout)
+            if not self.q:
+                return None
+            arr = self.q.popleft()
+            self.n -= len(arr)
+            return arr
+
+
+# ============================= AUDIO OUTPUT ===========================
+class AudioOut:
+    """aplay with a SMALL ring buffer and a SMALL pipe, so audio can never queue up behind the player."""
+
+    def __init__(self, device=ALSA_DEVICE, rate=SAMPLE_RATE):
+        self.p = subprocess.Popen(
+            ['aplay', '-D', device, '-t', 'raw', '-f', 'S16_LE', '-r', str(int(round(rate))), '-c', '1',
+             '-B', str(AUDIO_BUFFER_US), '-F', str(AUDIO_PERIOD_US)],
+            stdin=subprocess.PIPE, bufsize=0)
+        self.fd = self.p.stdin.fileno()
         try:
-            data = ser.read(4096)          # returns after 4096 bytes or 0.1 s
-        except Exception as e:
-            print(f"\nserial error: {e}", flush=True)
-            time.sleep(0.5)
-            continue
-        if not data:
-            continue
-        buf += data
-        pcm = extract_frames(buf, cnt)
-        if pcm is None:
-            continue
-        sel = pcm[:, MIC_CHANNELS].astype(np.float64) / 32768.0
-        cnt[CNT_FRAMES] += len(sel)
+            fcntl.fcntl(self.fd, 1031, PIPE_BYTES)        # F_SETPIPE_SZ
+        except OSError:
+            pass
+        self._n = array.array('i', [0])
+
+    def backlog(self):
         try:
-            out_q.put_nowait(sel)
-        except queue.Full:
-            cnt[CNT_DROPPED] += len(sel)
+            fcntl.ioctl(self.fd, termios.FIONREAD, self._n, True)
+            return self._n[0]
+        except OSError:
+            return 0
+
+    def write(self, data):
+        b = self.backlog()
+        stats['pipe_ms'] = 1000.0 * b / (2 * SAMPLE_RATE)
+        if b > MAX_PIPE_BACKLOG:                           # aplay is behind: skip instead of adding delay
+            stats['skipped'] += len(data) // 2
+            return
+        mv = memoryview(data)
+        while len(mv):
+            mv = mv[os.write(self.fd, mv):]
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.p.terminate()
+        except Exception:
+            pass
+
+
+def open_audio():
+    return AudioOut()
 
 
 # ============================= BEAMFORMER =============================
+def _lerp(rng, t):
+    return rng[0] + (rng[1] - rng[0]) * t
+
+
 class Beamformer:
     def __init__(self, positions):
         self.pos = np.asarray(positions, dtype=float)
@@ -177,53 +228,120 @@ class Beamformer:
         self.freqs = np.fft.rfftfreq(NFFT, 1.0 / SAMPLE_RATE)
         self.F = len(self.freqs)
         self.band = np.flatnonzero((self.freqs >= FREQ_MIN) & (self.freqs <= FREQ_MAX))
+        self.nb = len(self.band)
+        self.fb = self.freqs[self.band]
         self.hp = self.freqs < HIGH_PASS_HZ
-        self.R = np.tile(np.eye(self.M) * 1e-6, (self.F, 1, 1)).astype(complex)
+        self.eye = np.eye(self.M)
+        self.R = np.tile(self.eye * 1e-6, (self.nb, 1, 1)).astype(complex)      # covariance, band bins only
         self.ola = np.zeros(NFFT)
+        self.g_prev = np.ones(self.F)
         self._az = None
         self._a = None
-        self._w = None
-        self._wkey = None
-        self._hops = 0
+        self._beam_key = None
+        # sound-map grid: conj steering vectors laid out (Fb, n_az, M) so the whole map is one batched matmul
+        self.doa_az = np.arange(-180.0, 180.0, DOA_STEP_DEG)
+        U = np.stack([np.sin(np.radians(self.doa_az)), np.cos(np.radians(self.doa_az))], axis=1)
+        tau = U @ self.pos.T / SPEED_OF_SOUND                                   # (n_az, M)
+        A = np.exp(1j * 2 * np.pi * self.fb[None, :, None] * tau[:, None, :])   # (n_az, Fb, M)
+        self.A_T = np.ascontiguousarray(np.conj(A).transpose(1, 0, 2))          # (Fb, n_az, M)
+        self.doa = np.zeros(len(self.doa_az))
+        # diffuse-noise coherence of the array (3-D isotropic field) -> super-directive beamformer
+        d = np.linalg.norm(self.pos[:, None, :] - self.pos[None, :, :], axis=2)
+        self.gamma = np.sinc(2.0 * self.fb[:, None, None] * d[None] / SPEED_OF_SOUND)   # (Fb, M, M)
+
+    # ---- geometry helpers ----
+    def _steer(self, az_deg, freqs):
+        r = np.radians(az_deg)
+        u = np.array([np.sin(r), np.cos(r)])
+        tau = self.pos @ u / SPEED_OF_SOUND
+        return np.exp(1j * 2 * np.pi * freqs[:, None] * tau[None, :])
 
     def steering(self, az_deg):
         """a[f, m]: phase of a plane wave from azimuth az at mic m (mics nearer the source hear it earlier)."""
         if az_deg != self._az:
-            r = np.radians(az_deg)
-            u = np.array([np.sin(r), np.cos(r)])
-            tau = self.pos @ u / SPEED_OF_SOUND
-            self._a = np.exp(1j * 2 * np.pi * self.freqs[:, None] * tau[None, :])
+            self._a = self._steer(az_deg, self.freqs)
             self._az = az_deg
         return self._a
 
-    def process(self, frame, az_deg, mode):
-        """frame: (NFFT, M) float -> HOP output samples."""
-        X = np.fft.rfft(frame * self.win[:, None], axis=0)                 # (F, M)
-        self.R = ALPHA * self.R + (1 - ALPHA) * (X[:, :, None] * X[:, None, :].conj())
-
+    def _prepare(self, az_deg, t):
+        """Everything that only depends on (look direction, zoom): cached, recomputed when you click / zoom."""
+        key = (round(float(az_deg), 2), round(float(t), 3))
+        if key == self._beam_key:
+            return
         a = self.steering(az_deg)
-        if mode == 'mvdr' and self.M > 1 and len(self.band):
-            key = (az_deg, mode)
-            self._hops += 1
-            if self._w is None or self._wkey != key or self._hops % WEIGHT_EVERY == 0:
-                w = a / self.M
-                idx = self.band
-                Rb = self.R[idx]
-                tr = np.trace(Rb, axis1=1, axis2=2).real / self.M
-                Rb = Rb + (LOADING * tr + 1e-10)[:, None, None] * np.eye(self.M)
-                ab = a[idx]
-                Ria = np.linalg.solve(Rb, ab[..., None])[..., 0]            # R^-1 a
+        ab = a[self.band]
+        M = self.M
+        # super-directive weights  w = G^-1 a / (a^H G^-1 a),  G = diffuse coherence + loading
+        G = self.gamma + _lerp(SD_LOADING, t) * self.eye
+        Ga = np.linalg.solve(G, ab[..., None])[..., 0]
+        den = np.einsum('fm,fm->f', ab.conj(), Ga).real
+        self.w_sd = Ga / den[:, None]
+        # zoom filter normalisation: coherence a plane wave `reject` degrees away would produce, per frequency
+        reject = _lerp(MASK_REJECT_DEG, t)
+        c_off = np.zeros(self.nb)
+        for sgn in (-1.0, 1.0):
+            a2 = self._steer(az_deg + sgn * reject, self.fb)
+            c_off = np.maximum(c_off, np.abs(np.einsum('fm,fm->f', ab.conj(), a2)) ** 2 / M ** 2)
+        self.c_off = np.minimum(c_off, MASK_C_OFF_CAP)
+        self._beam_key = key
+
+    def process(self, frame, az_deg, mode, zoom=1.0, mask_on=True):
+        """frame: (NFFT, M) float -> HOP output samples."""
+        M = self.M
+        b = self.band
+        X = np.fft.rfft(frame * self.win[:, None], axis=0)                      # (F, M)
+        Xb = X[b]
+        self.R = ALPHA * self.R + (1 - ALPHA) * (Xb[:, :, None] * Xb[:, None, :].conj())
+
+        mag = np.abs(Xb)
+        Xn = Xb / (mag + 1e-12)                                                 # phase only
+
+        # ---- sound map (SRP-PHAT), energy-gated so quiet noise bins do not vote ----
+        E = (mag ** 2).sum(axis=1)
+        wgt = E / (E + np.median(E) + 1e-12)
+        s = np.matmul(self.A_T, Xn[:, :, None])[..., 0]                         # (Fb, n_az)
+        p = ((s.real ** 2 + s.imag ** 2) * wgt[:, None]).sum(axis=0) / (wgt.sum() * M ** 2 + 1e-12)
+        self.doa = DOA_SMOOTH * self.doa + (1 - DOA_SMOOTH) * p
+
+        t = min(max((zoom - 1.0) / (ZOOM_MAX - 1.0), 0.0), 1.0)
+
+        if mode == 'omni':
+            Y = X.mean(axis=1)
+        else:
+            self._prepare(az_deg, t)
+            a = self.steering(az_deg)
+            ab = a[b]
+            w = a / M                                                           # delay-and-sum
+            if mode == 'sd':
+                w = w.copy()
+                w[b] = self.w_sd
+            elif mode == 'mvdr' and M > 1 and self.nb:
+                tr = np.trace(self.R, axis1=1, axis2=2).real / M
+                Rb = self.R + (_lerp(MVDR_LOADING, t) * tr + 1e-10)[:, None, None] * self.eye
+                Ria = np.linalg.solve(Rb, ab[..., None])[..., 0]
                 den = np.einsum('fm,fm->f', ab.conj(), Ria).real
                 w = w.copy()
-                w[idx] = Ria / den[:, None]                                 # distortionless in look direction
-                self._w = w
-                self._wkey = key
-            w = self._w
-        else:
-            w = a / self.M                                                  # delay-and-sum weights
+                w[b] = Ria / den[:, None]
+            Y = np.einsum('fm,fm->f', w.conj(), X)
 
-        Y = np.einsum('fm,fm->f', w.conj(), X)
+            # ---- zoom filter: keep bins whose phase pattern matches the look direction ----
+            if mask_on and self.nb >= 3:
+                c = np.abs(np.einsum('fm,fm->f', ab.conj(), Xn)) ** 2 / M ** 2          # 0..1, per bin
+                sc = np.clip((c - self.c_off) / (1.0 - self.c_off + 1e-6), 0.0, 1.0)    # 0 = like a rejected direction
+                fl = _lerp(MASK_FLOOR, t)
+                g = fl + (1.0 - fl) * sc ** _lerp(MASK_GAMMA, t)
+                g = np.convolve(np.pad(g, 1, mode='edge'), [0.25, 0.5, 0.25], mode='valid')
+                gfull = np.full(self.F, g.mean())
+                gfull[b] = g
+                # fast attack, slow release: bins open at once, close gradually (less 'musical noise')
+                gfull = np.where(gfull > self.g_prev, 0.5 * gfull + 0.5 * self.g_prev,
+                                 MASK_RELEASE * self.g_prev + (1 - MASK_RELEASE) * gfull)
+                self.g_prev = gfull
+                Y = Y * gfull
+
         Y[self.hp] = 0.0
+        if mode != 'omni' and mask_on:
+            Y = Y * 10 ** (MAKEUP_DB_MAX * t / 20.0)
         y = np.fft.irfft(Y, NFFT) * self.win
         self.ola += y
         out = self.ola[:HOP].copy()
@@ -232,178 +350,115 @@ class Beamformer:
 
 
 # ================================ THREADS =============================
-def dsp_loop(q, player):
-    global running
-    bf = Beamformer(MIC_POSITIONS)
-    in_buf = np.zeros((0, bf.M))
+def reader_loop(ser, fq):
+    buf = bytearray()
+    chunk = FRAME * READ_FRAMES
     while running:
         try:
-            arr = q.get(timeout=0.2)
-        except queue.Empty:
+            data = ser.read(max(chunk, ser.in_waiting))     # blocks ~2 ms for a full chunk instead of spinning on 1-byte reads
+        except Exception as e:
+            print(f"\nserial error: {e}")
+            time.sleep(0.5)
             continue
+        if not data:
+            continue
+        buf += data
+        pcm = extract_frames(buf)
+        if pcm is None:
+            continue
+        sel = pcm[:, MIC_CHANNELS].astype(np.float64) / 32768.0
+        stats['frames'] += len(sel)
+        fq.put(sel)
+
+
+def dsp_loop(fq, player):
+    global running
+    bfo = Beamformer(MIC_POSITIONS)
+    in_buf = np.zeros((0, bfo.M))
+    doa_state['az'] = bfo.doa_az
+    while running:
+        arr = fq.get()
+        if arr is None:
+            continue
+        stats['q_ms'] = 1000.0 * fq.n / SAMPLE_RATE
         in_buf = np.concatenate([in_buf, arr])
         outs = []
+        t0 = time.perf_counter()
         while len(in_buf) >= NFFT:
-            t0 = time.perf_counter()
-            outs.append(bf.process(in_buf[:NFFT], AZIMUTH_SIGN * azimuth, mode))
-            dt = time.perf_counter() - t0
-            with lock:
-                dsp_t['busy'] += dt
-                dsp_t['calls'] += 1
-                if dt > dsp_t['max']:
-                    dsp_t['max'] = dt
+            outs.append(bfo.process(in_buf[:NFFT], AZIMUTH_SIGN * azimuth, mode, zoom, mask_on))
             in_buf = in_buf[HOP:]
         if outs:
-            raw = np.concatenate(outs)
-            with lock:
-                level['sum_sq'] += float(np.dot(raw, raw))
-                level['n'] += len(raw)
-                level['last_rms'] = math.sqrt(float(np.mean(raw * raw)))
-            y = np.clip(raw * gain, -1.0, 1.0)
+            dt = time.perf_counter() - t0
+            stats['dsp_load'] = 0.9 * stats['dsp_load'] + 0.1 * (dt / (len(outs) * HOP / SAMPLE_RATE))
+            doa_state['p'] = bfo.doa
+            y = np.clip(np.concatenate(outs) * gain, -1.0, 1.0)
             try:
-                player.stdin.write((y * 32767).astype('<i2').tobytes())
-                player.stdin.flush()
-            except (BrokenPipeError, ValueError):
+                player.write((y * 32767).astype('<i2').tobytes())
+            except (BrokenPipeError, ValueError, OSError):
                 print("\naplay closed - stopping (check ALSA_DEVICE / `aplay -l`)")
                 running = False
 
 
-def aplay_stderr_loop(proc):
-    """Count ALSA underruns. A non-zero count means the DSP is not keeping up with playback."""
-    for line in proc.stderr:
-        n = line.count(b'underrun')
-        if n:
-            with lock:
-                stats['underrun'] += n
-
-
-def stats_loop(cnt):
-    last_t, last_n, last_busy = time.time(), 0, 0.0
-    budget_ms = HOP / SAMPLE_RATE * 1000
+def stats_loop():
+    last_t, last_n = time.time(), 0
     while running:
         time.sleep(5.0)
         now = time.time()
-        n = cnt[CNT_FRAMES]
-        with lock:
-            busy = dsp_t['busy']
-            mx = dsp_t['max']
-            dsp_t['max'] = 0.0
-            rms = level['last_rms']
-            under = stats['underrun']
-        wall = now - last_t
-        load = (busy - last_busy) / wall * 100
-        print(f"[stats] {(n - last_n) / wall:7.0f} frames/s | dsp {load:4.1f}% | "
-              f"max call {mx * 1000:4.1f} ms (budget {budget_ms:.1f}) | "
-              f"dropped {cnt[CNT_DROPPED]} | resync {cnt[CNT_RESYNC]} | underrun {under} | "
-              f"rms {rms:.4f} | az {azimuth:+.0f} | {mode} | gain {gain:g}")
-        last_t, last_n, last_busy = now, n, busy
-
-
-def sweep(step=15, hold=2.0):
-    """Sweep the beam across -90..+90 and report output level per angle.
-    Leaves the beam pointed at the loudest angle."""
-    global azimuth
-    print(f"sweeping -90..+90 in {step} deg steps, {hold:g} s each. Keep the source still.")
-    results = []
-    for ang in range(-90, 91, step):
-        azimuth = float(ang)
-        time.sleep(0.5)                        # let the covariance settle
-        with lock:
-            level['sum_sq'] = 0.0
-            level['n'] = 0
-        time.sleep(hold)
-        with lock:
-            s, n = level['sum_sq'], level['n']
-        rms = math.sqrt(s / n) if n else 0.0
-        db = 20 * math.log10(rms) if rms > 0 else -120.0
-        results.append((ang, rms))
-        print(f"  {ang:+4d} deg   rms {rms:.5f}   {db:6.1f} dBFS")
-    peak_ang, _ = max(results, key=lambda r: r[1])
-    azimuth = float(peak_ang)
-    print(f"peak at {peak_ang:+d} deg, beam set there.")
-    print("If that is not where the source is, flip AZIMUTH_SIGN.")
+        n = stats['frames']
+        print(f"[stats] {(n - last_n) / (now - last_t):7.0f} fr/s | DSP {stats['dsp_load'] * 100:3.0f}% of real time | "
+              f"queue {stats['q_ms']:3.0f} ms | pipe {stats['pipe_ms']:3.0f} ms | dropped {stats['dropped']} "
+              f"skipped {stats['skipped']} resync {stats['resync']} | az {azimuth:+.0f} | {mode} | "
+              f"zoom {zoom:.1f}x | filter {'on' if mask_on else 'off'} | gain {gain:g}")
+        last_t, last_n = now, n
 
 
 # ================================ MAIN ================================
 def main():
-    global running, azimuth, mode, gain
+    global running, azimuth, mode, gain, zoom, mask_on
     port = sys.argv[1] if len(sys.argv) > 1 else SERIAL_PORT
-
-    d = [np.linalg.norm(MIC_POSITIONS[i] - MIC_POSITIONS[j])
-         for i in range(len(MIC_POSITIONS)) for j in range(i + 1, len(MIC_POSITIONS))]
-    print("=" * 66)
-    print("WYSH beamformer")
-    print(f"  serial   : {port} @ {SERIAL_BAUD}")
-    print(f"  channels : {MIC_CHANNELS}  ({len(MIC_CHANNELS)} mics)")
-    if d:
-        print(f"  spacing  : {min(d) * 1000:.1f} mm min  -> spatial aliasing above ~{SPEED_OF_SOUND / (2 * min(d)):.0f} Hz")
-    print(f"  audio out: {ALSA_DEVICE}  (buffer {ALSA_BUFFER_US / 1000:.0f} ms)")
-    print("=" * 66)
-
-    q = mp.Queue(maxsize=QUEUE_CHUNKS)
-    cnt = mp.Array('q', 3)
-    reader = mp.Process(target=reader_proc, args=(port, SERIAL_BAUD, q, cnt), daemon=True)
-    reader.start()
-    time.sleep(0.5)
-    if not reader.is_alive():
-        print("Reader could not open the serial port. Check the message above.")
-        print("Check: ls -l /dev/serial0  |  python3 -m serial.tools.list_ports -v")
+    print("WYSH beamformer (stand-alone)")
+    print("  <number> steer (deg) | m cycle omni/das/sd/mvdr | z <x> zoom 1..4 | f filter on/off | g <x> gain | q quit")
+    try:
+        ser = serial.Serial(port, SERIAL_BAUD, timeout=0.1)
+        ser.reset_input_buffer()
+    except Exception as e:
+        print(f"Cannot open {port}: {e}")
         sys.exit(1)
-
-    player = subprocess.Popen(
-        ['aplay', '-D', ALSA_DEVICE, '-t', 'raw', '-f', 'S16_LE',
-         '-r', str(int(round(SAMPLE_RATE))), '-c', '1', '-B', str(ALSA_BUFFER_US)],
-        stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-
-    threads = [
-        (dsp_loop, (q, player)),
-        (stats_loop, (cnt,)),
-        (aplay_stderr_loop, (player,)),
-    ]
-    for fn, args in threads:
+    player = open_audio()
+    fq = FrameQueue(int(MAX_BUFFER_S * SAMPLE_RATE))
+    for fn, args in ((reader_loop, (ser, fq)), (dsp_loop, (fq, player)), (stats_loop, ())):
         threading.Thread(target=fn, args=args, daemon=True).start()
-
-    print(__doc__.split("Controls while running:")[1])
     while running:
         try:
             cmd = input("beam> ").strip().lower()
         except (KeyboardInterrupt, EOFError):
             break
-        if not cmd:
-            continue
         if cmd == 'q':
             break
-        if cmd in ('s', 'sweep'):
-            sweep()
         elif cmd == 'm':
-            mode = 'das' if mode == 'mvdr' else 'mvdr'
-            print(f"mode: {mode}")
-        elif cmd.startswith('g'):
+            mode = MODES[(MODES.index(mode) + 1) % len(MODES)]
+            print("mode:", mode)
+        elif cmd == 'f':
+            mask_on = not mask_on
+            print("zoom filter:", mask_on)
+        elif cmd[:1] in 'gz' and cmd[1:].strip():
             try:
-                gain = float(cmd[1:])
-                print(f"gain: {gain:g}")
-            except ValueError:
-                print("usage: g 5")
-        else:
-            try:
-                a = float(cmd)
-                if -180 <= a <= 180:
-                    azimuth = a
-                    print(f"beam -> {a:+.0f} deg")
+                v = float(cmd[1:])
+                if cmd[0] == 'g':
+                    gain = v
                 else:
-                    print("angle must be -180..180")
+                    zoom = min(max(v, 1.0), ZOOM_MAX)
+            except ValueError:
+                print("usage: g 5 | z 2")
+        elif cmd:
+            try:
+                azimuth = float(cmd)
             except ValueError:
                 print("unknown command")
-
     running = False
     time.sleep(0.3)
-    try:
-        player.stdin.close()
-    except Exception:
-        pass
-    player.terminate()
-    reader.terminate()
-    print("done")
+    player.close()
+    ser.close()
 
 
 if __name__ == '__main__':
